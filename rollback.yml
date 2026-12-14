@@ -1,0 +1,30 @@
+---
+- name: Revert custom clamshell-fprint authselect profile
+  hosts: localhost
+  connection: local
+  become: true
+
+  vars:
+    custom_profile_name: "clamshell-fprint"
+    target_base_profile: "sssd"
+
+  tasks:
+    - name: Query current authselect profile and features
+      ansible.builtin.command: authselect current --raw
+      register: authselect_current
+      changed_when: false
+      failed_when: false
+
+    - name: Extract active features
+      ansible.builtin.set_fact:
+        active_features: "{{ authselect_current.stdout.split()[1:] if authselect_current.rc == 0 else ['with-fingerprint'] }}"
+
+    - name: Revert to base authselect profile
+      ansible.builtin.command:
+        cmd: "authselect select {{ target_base_profile }} {{ active_features | join(' ') }} --force"
+      when: authselect_current.stdout.startswith('custom/' + custom_profile_name)
+
+    - name: Remove custom authselect profile directory
+      ansible.builtin.file:
+        path: "/etc/authselect/custom/{{ custom_profile_name }}"
+        state: absent

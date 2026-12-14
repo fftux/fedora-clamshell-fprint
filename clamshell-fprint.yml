@@ -1,0 +1,88 @@
+---
+- name: Configure authselect to skip fingerprint auth when laptop lid is closed
+  hosts: localhost
+  connection: local
+  become: true
+
+  vars:
+    custom_profile_name: "clamshell-fprint"
+    fallback_base_profile: "sssd"
+
+  tasks:
+    - name: Verify authselect is installed
+      ansible.builtin.command: which authselect
+      register: authselect_bin
+      changed_when: false
+
+    - name: Detect ACPI lid state file path
+      ansible.builtin.find:
+        paths: /proc/acpi/button/lid
+        patterns: state
+        recurse: true
+      register: lid_files
+
+    - name: Fail if no ACPI lid state file is found
+      ansible.builtin.fail:
+        msg: "No lid state file found under /proc/acpi/button/lid/*/state. This host may not be a laptop or uses a different lid interface."
+      when: lid_files.matched == 0
+
+    - name: Set lid_state_file fact
+      ansible.builtin.set_fact:
+        lid_state_file: "{{ (lid_files.files | sort(attribute='path') | first).path }}"
+
+    - name: Query current authselect profile and features
+      ansible.builtin.command: authselect current --raw
+      register: authselect_current
+      changed_when: false
+      failed_when: false
+
+    - name: Parse active base profile and feature list
+      ansible.builtin.set_fact:
+        raw_tokens: "{{ authselect_current.stdout.split() if authselect_current.rc == 0 and authselect_current.stdout | length > 0 else [fallback_base_profile] }}"
+
+    - name: Determine base profile and ensure with-fingerprint is included
+      ansible.builtin.set_fact:
+        detected_base_profile: "{{ fallback_base_profile if (raw_tokens[0].startswith('custom/')) else raw_tokens[0] }}"
+        active_features: "{{ ((raw_tokens[1:] + ['with-fingerprint']) | unique) | list }}"
+
+    - name: Check if custom authselect profile already exists
+      ansible.builtin.stat:
+        path: "/etc/authselect/custom/{{ custom_profile_name }}"
+      register: custom_profile_dir
+
+    - name: Create custom authselect profile from detected base profile
+      ansible.builtin.command:
+        cmd: "authselect create-profile {{ custom_profile_name }} -b {{ detected_base_profile }} --symlink-meta"
+      when: not custom_profile_dir.stat.exists
+
+    - name: Check if system-auth template contains pam_fprintd.so
+      ansible.builtin.command:
+        cmd: "grep -q 'pam_fprintd.so' /etc/authselect/custom/{{ custom_profile_name }}/system-auth"
+      register: has_fprintd
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if base profile does not support pam_fprintd.so
+      ansible.builtin.fail:
+        msg: "pam_fprintd.so not found in /etc/authselect/custom/{{ custom_profile_name }}/system-auth."
+      when: has_fprintd.rc != 0
+
+    - name: Inject lid-state check above pam_fprintd.so in system-auth template
+      ansible.builtin.lineinfile:
+        path: "/etc/authselect/custom/{{ custom_profile_name }}/system-auth"
+        regexp: '^\s*auth\s+\[success=ignore default=1\]\s+pam_exec\.so\s+quiet\s+/usr/bin/grep\s+-qs\s+open\s+/proc/acpi/button/lid/'
+        insertbefore: '^\s*auth\s+sufficient\s+pam_fprintd\.so'
+        line: 'auth        [success=ignore default=1]                   pam_exec.so quiet /usr/bin/grep -qs open {{ lid_state_file }} {include if "with-fingerprint"}'
+        state: present
+      notify: Apply authselect profile
+
+    - name: Ensure custom authselect profile is selected with preserved features
+      ansible.builtin.command:
+        cmd: "authselect select custom/{{ custom_profile_name }} {{ active_features | join(' ') }} --force"
+      when: authselect_current.stdout.strip() != ("custom/" + custom_profile_name + " " + (active_features | join(' '))).strip()
+      changed_when: true
+
+  handlers:
+    - name: Apply authselect profile
+      ansible.builtin.command:
+        cmd: "authselect apply-changes"
